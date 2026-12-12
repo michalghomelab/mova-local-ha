@@ -122,7 +122,7 @@ jobs:
         run: |
           base=$(sed -nE 's/^FROM ([^ ]+).*/\1/p' src/Dockerfile | head -1)
           docker run --rm -v "$PWD/src:/w" -w /w "$base" sh -c \
-            'apk add --no-cache ffmpeg openssl >/dev/null && pip install --quiet pytest && python3 -m pytest -q -p no:cacheprovider'
+            'apk add --no-cache ffmpeg openssl bash rsync >/dev/null && pip install --quiet pytest && python3 -m pytest -q -p no:cacheprovider'
 
       - name: Build and push
         if: steps.check.outputs.build == 'true'
