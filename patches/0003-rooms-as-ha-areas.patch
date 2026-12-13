@@ -1,17 +1,17 @@
-From abe3cd2b329b48b8c10c76fa40bb4a4df33c74d3 Mon Sep 17 00:00:00 2001
-From: michal <michal@gilewski.it>
-Date: Sun, 13 Dec 2026 09:36:42 +0100
-Subject: [PATCH] Rooms as Home Assistant areas (vacuum.clean_area)
+From 856153172baf11adfcdea119118bbe92546b66e2 Mon Sep 17 00:00:00 2001
+From: michalg- <6586000+michalg-@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:50:04 +0100
+Subject: [PATCH] discovery: offer the saved map's rooms to vacuum.clean_area
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-HA's MQTT vacuum supports clean_area (HA 2026.5+) when its discovery
-config has a clean_segments_command_topic and its state JSON carries
-"segments". The add-on already knows the rooms of the saved map and has
-clean_segment, but did not offer them to HA, so area shortcuts and
-"clean the bedroom" stopped working after a move from the Tasshack
-integration.
+HA's MQTT vacuum supports vacuum.clean_area from HA 2026.5 when its
+discovery config has a clean_segments_command_topic and its state JSON
+carries "segments". The add-on already knows the rooms of the saved map
+and has clean_segment, but did not offer the rooms to HA, so cleaning
+by area (dashboard shortcuts, automations, Assist) stopped working
+after a move from the Tasshack integration.
 
 - discovery: clean_segments_command_topic <base>/vacuum/clean_segments;
   the state JSON gets segments {"<map id>_<room id>": name} once a saved
@@ -21,28 +21,33 @@ integration.
   Ids of another saved map are left out, as the integration does, and so
   are ids of a removed room; none left, bad payload or no map: refused
 - the map id in the segment id keeps a room mapped on one saved map from
-  standing in for the same room id on another. Only the current saved
-  map's rooms are offered (HA's MQTT vacuum has no segment groups)
-- ENTITIES.md: §0 [HA] tag, §2.3, §2.6, §5.1; README highlights
+  standing in for the same room id on another. The integration uses the
+  map's index in its sorted map list instead, so the ids differ. Only the
+  current saved map's rooms are offered (HA's MQTT vacuum has no segment
+  groups)
+- HA before 2026.5 ignores both: its vacuum discovery schema allows
+  extra keys, and it keeps other state keys internally without exposing
+  them (2026.4.0 source)
+- ENTITIES.md: §0 [HA: <file>] tag, §2.3, §2.6, §5.1; README highlights
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  README.md                     |  2 +-
  addon/mova_local/commands.py  | 34 ++++++++++++++++--
  addon/mova_local/discovery.py | 12 ++++++-
- addon/mova_local/mapimg.py    |  6 ++++
- docs/ENTITIES.md              | 10 ++++--
+ addon/mova_local/mapimg.py    |  8 +++++
+ docs/ENTITIES.md              | 12 ++++---
  mova_local/commands.py        | 34 ++++++++++++++++--
  mova_local/discovery.py       | 12 ++++++-
- mova_local/mapimg.py          |  6 ++++
+ mova_local/mapimg.py          |  8 +++++
  tests/test_commands.py        | 67 +++++++++++++++++++++++++++++++++++
  tests/test_discovery_all.py   |  1 +
  tests/test_discovery_map.py   | 59 ++++++++++++++++++++++++++++++
  tests/test_mapimg.py          |  7 ++++
- 12 files changed, 238 insertions(+), 12 deletions(-)
+ 12 files changed, 243 insertions(+), 13 deletions(-)
 
 diff --git a/README.md b/README.md
-index 4d89b43..987d9b0 100644
+index 4d89b43..4dfa2ca 100644
 --- a/README.md
 +++ b/README.md
 @@ -27,7 +27,7 @@ The robot stays on its stock firmware. To go back to the vendor cloud, you turn
@@ -50,7 +55,7 @@ index 4d89b43..987d9b0 100644
  ## Highlights
  
 -- **Cleaning:** rooms, zones, go to point, spot clean, suction and mop modes, CleanGenius, shortcuts and schedules.
-+- **Cleaning:** rooms (also as Home Assistant areas with `vacuum.clean_area`, Home Assistant 2026.5 or later), zones, go to point, spot clean, suction and mop modes, CleanGenius, shortcuts and schedules.
++- **Cleaning:** rooms (also by Home Assistant area with `vacuum.clean_area`, from Home Assistant 2026.5), zones, go to point, spot clean, suction and mop modes, CleanGenius, shortcuts and schedules.
  - **Map editing with a safety net:** no-go zones, walls, thresholds, carpets, furniture, room types, merge and split. The add-on backs up the map before every edit, and the restore was proven byte for byte on the robot.
  - **Station:** mop washing and drying, auto-empty, dust bag drying, detergent settings.
  - **Camera:** real-time video (864x480, 15 fps) through a peer-to-peer client written in plain Python, near-live clips, remote driving, camera patrols.
@@ -166,16 +171,18 @@ index 1207faf..b639660 100644
          for suffix in ent.SELECTS:
              out[f"{base}/select/{suffix}/set"] = lambda payload, suffix=suffix: cmd.select(suffix, payload)
 diff --git a/addon/mova_local/mapimg.py b/addon/mova_local/mapimg.py
-index dfcecf7..647c770 100644
+index dfcecf7..9ea9f46 100644
 --- a/addon/mova_local/mapimg.py
 +++ b/addon/mova_local/mapimg.py
-@@ -355,6 +355,12 @@ def vacuum_attributes(saved, live, on_dock, task_open):
+@@ -355,6 +355,14 @@ def vacuum_attributes(saved, live, on_dock, task_open):
              "current_segment": current_room(saved, vacuum_position(saved, live, on_dock))}
  
  
 +def ha_segments(saved):
 +    """§2.3 HA segments: {"<map id>_<room id>": room}. The map id keeps a room mapped on one saved map from standing
-+    in for the same room id on another [Tasshack: vacuum.py `_get_segments` uses "<map index>_<segment id>"]."""
++    in for the same room id on another. The integration uses "<map index>_<segment id>" instead
++    [Tasshack: vacuum.py `_get_segments`]: its index is the map's place in the sorted map list, so deleting an
++    earlier map shifts it [Tasshack: dreame/map.py `_refresh_map_list`]."""
 +    return {f"{saved.map_id}_{r['room_id']}": r for r in saved.rooms.values()}
 +
 +
@@ -183,7 +190,7 @@ index dfcecf7..647c770 100644
      """(state, attributes) of sensor.<P>_current_room, or (None, None) when no room is known."""
      rid = current_room(saved, vacuum_position(saved, live, on_dock))
 diff --git a/docs/ENTITIES.md b/docs/ENTITIES.md
-index 60ef55a..1b761df 100644
+index 60ef55a..0304654 100644
 --- a/docs/ENTITIES.md
 +++ b/docs/ENTITIES.md
 @@ -11,7 +11,8 @@ Conventions and placeholders: `PROTOCOL.md` §0 and `EXTRAS.md` (`<DID>`, `<P>`
@@ -191,7 +198,7 @@ index 60ef55a..1b761df 100644
  - `[observed]`: seen in the state dump of a running setup (all entities of one robot, fw 4.3.9, taken while docked), in its dashboard page and HA packages, or in this repo's code.
  - `[Tasshack]`: read from the source of Tasshack dreame-vacuum v2.0.3 (MIT). File names are given, line numbers are not.
 -- `[inferred]`: a decision or reasoning of this spec. Everything about Home Assistant's own MQTT platforms is `[inferred]`: no HA source was available when this was written (§12 Q1).
-+- `[inferred]`: a decision or reasoning of this spec. Everything about Home Assistant's own MQTT platforms is `[inferred]` unless tagged `[HA]`: no HA source was available when this was written (§12 Q1).
++- `[inferred]`: a decision or reasoning of this spec. Everything about Home Assistant's own MQTT platforms is `[inferred]` unless tagged `[HA: <file>]`: no HA source was available when this spec was first written (§12 Q1).
 +- `[HA: <file>]`: read from Home Assistant core 2026.12.2, `homeassistant/components/<file>`.
  
  "The page" is the user's custom dashboard page. "The packages" are the user's HA packages (notifications, extras, say, assistant). Neither is in this repo.
@@ -200,8 +207,8 @@ index 60ef55a..1b761df 100644
  | `request_map` | none | | §6.4 map request |
  
  - `clean_segment` honours the existing option `select_saved_map_before_room_clean` (PROTOCOL §9) [inferred].
-+- `vacuum.clean_area` (HA's areas, Home Assistant 2026.5 or later): the vacuum also gets `clean_segments_command_topic` = `<base>/vacuum/clean_segments`, and the state JSON carries `segments` = `{"<map id>_<room id>": <room name>}` for the rooms of the saved map (§6.5) [HA: mqtt/vacuum.py]. HA turns its clean-area feature on with the first state that has segments, keeps the area-to-segment mapping itself, and publishes the mapped ids as one JSON list of strings [HA: vacuum/services.py]. The ids of the current map become one `clean_segment` of those rooms in that order (same validation, defaults and limit). Ids of another saved map are left out, as the integration does [Tasshack: vacuum.py `async_clean_segments`]; so are ids of a room the map no longer has [inferred]. Nothing left, not a JSON list of strings, or no map yet: refused. The map id keeps a room mapped on one saved map from standing in for the same room id on another.
-+- Only the rooms of the current saved map are offered (the integration offers every saved map's rooms, grouped by map; HA's MQTT vacuum has no group). A renamed, new or removed room, or on a robot with several saved maps a switch to another map, replaces the list, and HA raises its "segments changed" repair until the area mapping is saved again [HA: vacuum/entity.py].
++- `vacuum.clean_area` (HA's areas, Home Assistant 2026.5 or later): the vacuum also gets `clean_segments_command_topic` = `<base>/vacuum/clean_segments`, and the state JSON carries `segments` = `{"<map id>_<room id>": <room name>}` for the rooms of the saved map (§6.5) [HA: mqtt/vacuum.py]. HA turns its clean-area feature on with the first state that has segments, keeps the area-to-segment mapping itself, and publishes the mapped ids as one JSON list of strings [HA: vacuum/services.py, mqtt/vacuum.py]. The ids of the current map become one `clean_segment` of those rooms in that order (same validation, defaults and limit). Ids of another saved map are left out, as the integration does [Tasshack: vacuum.py `async_clean_segments`]; so are ids of a room the map no longer has [inferred]. Nothing left, not a JSON list of strings, or no map yet: refused. The map id keeps a room mapped on one saved map from standing in for the same room id on another.
++- Only the rooms of the current saved map are offered (the integration offers every saved map's rooms, grouped by map; HA's MQTT vacuum has no group). A renamed, new or removed room, or on a robot with several saved maps a switch to another map, replaces the list, and HA raises its "segments changed" repair until the area mapping is saved again [HA: mqtt/vacuum.py, vacuum/entity.py].
  - Refused while the robot is offline. Refusals are logged with the reason and never raised; HA gets no error back over MQTT [inferred]. The page shows its toast on the service call's own result, as it does today.
  
  ### 2.4 Edits to the page (exact)
@@ -214,9 +221,12 @@ index 60ef55a..1b761df 100644
  
  ## 3. Rules for every entity
  
-@@ -146,7 +149,7 @@ Count: the consumers reference 51 distinct ids. 3 are not entities (§5.7), 4 ar
+@@ -144,9 +147,9 @@ Simplified from the integration's status logic [Tasshack: device.py]; each is a
+ Count: the consumers reference 51 distinct ids. 3 are not entities (§5.7), 4 are already published by this add-on, 1 is a camera that is neither the integration's nor this add-on's. That leaves 43 integration entities. The page needs 6 more that the id list missed (the map camera and five `*_time_left` sensors). This spec defines **49 entities**: 1 vacuum, 1 camera, 36 sensors, 1 binary sensor, 6 selects, 3 buttons, 1 switch.
+ 
  ### 5.1 `vacuum.<P>` (name: empty, so the entity carries the device name)
- MQTT vacuum, state schema. `supported_features`: `start`, `pause`, `stop`, `return_home`, `locate`, `status`, `fan_speed`, `send_command` [inferred names]. No battery feature (the battery sensor has it).
+-MQTT vacuum, state schema. `supported_features`: `start`, `pause`, `stop`, `return_home`, `locate`, `status`, `fan_speed`, `send_command` [inferred names]. No battery feature (the battery sensor has it).
++MQTT vacuum, state schema. `supported_features`: `start`, `pause`, `stop`, `return_home`, `locate`, `status`, `fan_speed`, `send_command` [inferred names]. No battery feature (the battery sensor has it). Clean area has no name in this list: HA adds the feature itself once a state carries `segments` (§2.3) [HA: mqtt/vacuum.py].
  
 -State JSON on `<base>/vacuum/state`: `{"state": <s>, "fan_speed": <f>}`.
 +State JSON on `<base>/vacuum/state`: `{"state": <s>, "fan_speed": <f>}`, plus `segments` (§2.3) once a saved map with rooms is known.
@@ -343,16 +353,18 @@ index 1207faf..b639660 100644
          for suffix in ent.SELECTS:
              out[f"{base}/select/{suffix}/set"] = lambda payload, suffix=suffix: cmd.select(suffix, payload)
 diff --git a/mova_local/mapimg.py b/mova_local/mapimg.py
-index dfcecf7..647c770 100644
+index dfcecf7..9ea9f46 100644
 --- a/mova_local/mapimg.py
 +++ b/mova_local/mapimg.py
-@@ -355,6 +355,12 @@ def vacuum_attributes(saved, live, on_dock, task_open):
+@@ -355,6 +355,14 @@ def vacuum_attributes(saved, live, on_dock, task_open):
              "current_segment": current_room(saved, vacuum_position(saved, live, on_dock))}
  
  
 +def ha_segments(saved):
 +    """§2.3 HA segments: {"<map id>_<room id>": room}. The map id keeps a room mapped on one saved map from standing
-+    in for the same room id on another [Tasshack: vacuum.py `_get_segments` uses "<map index>_<segment id>"]."""
++    in for the same room id on another. The integration uses "<map index>_<segment id>" instead
++    [Tasshack: vacuum.py `_get_segments`]: its index is the map's place in the sorted map list, so deleting an
++    earlier map shifts it [Tasshack: dreame/map.py `_refresh_map_list`]."""
 +    return {f"{saved.map_id}_{r['room_id']}": r for r in saved.rooms.values()}
 +
 +
