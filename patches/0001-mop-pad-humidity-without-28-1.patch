@@ -1,6 +1,6 @@
-From 19088de090594396d3fc7ebf48f29fd1d39b3ee1 Mon Sep 17 00:00:00 2001
+From 6b153220ebec24e5752c2d78acc958db498448ff Mon Sep 17 00:00:00 2001
 From: michal <michal@gilewski.it>
-Date: Sat, 12 Dec 2026 23:48:41 +0100
+Date: Sun, 13 Dec 2026 00:47:16 +0100
 Subject: [PATCH] Mop pad humidity on robots without 28.1: byte 2 of 4.23
 
 Robots that do not report property 28.1 (wetness level) keep the mop pad
@@ -11,35 +11,50 @@ Ultra (r2257o, fw 4.3.9_1624) 4.23 is 0x030000 and the integration showed
 
 - select mop_pad_humidity: read byte 2 of 4.23 when 28.1 is absent;
   28.1 still wins when the robot reports it
-- write: byte 2 replaced, the other bytes kept, 4.23 read right before
-  the write (as cleaning_mode does)
+- write: byte 2 replaced, the other bytes kept. A select whose write goes
+  to 4.23 reads 4.23 right before the write, so cleaning_mode and this
+  path share one rule
+- a write is refused when that read moves it to another property (byte 2
+  no longer a level), so a robot without 28.1 never gets a 28.1 write
 - clean_segment and the task commands take the water level from the
   same select, so they no longer fall back to moist on these robots
+- level codes from tables.MOP_PAD_HUMIDITY_NAMES and MopPadHumidity
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- addon/mova_local/commands.py |  5 +++--
- addon/mova_local/entities.py | 21 +++++++++++++++++++--
- addon/mova_local/tasks.py    |  2 +-
- docs/ENTITIES.md             |  4 ++--
- mova_local/commands.py       |  5 +++--
- mova_local/entities.py       | 21 +++++++++++++++++++--
- mova_local/tasks.py          |  2 +-
- tests/test_commands.py       | 31 +++++++++++++++++++++++++++++--
- tests/test_entities.py       |  5 +++++
- 9 files changed, 82 insertions(+), 14 deletions(-)
+ addon/mova_local/commands.py |  9 +++++----
+ addon/mova_local/entities.py | 15 +++++++++++++++
+ addon/mova_local/tasks.py    |  4 ++--
+ docs/ENTITIES.md             |  6 +++---
+ mova_local/commands.py       |  9 +++++----
+ mova_local/entities.py       | 15 +++++++++++++++
+ mova_local/tasks.py          |  4 ++--
+ tests/test_audit_commands.py | 11 +++++++++++
+ tests/test_commands.py       | 28 ++++++++++++++++++++++++++++
+ tests/test_entities.py       |  6 ++++++
+ tests/test_tasks.py          |  6 ++++++
+ 11 files changed, 98 insertions(+), 15 deletions(-)
 
 diff --git a/addon/mova_local/commands.py b/addon/mova_local/commands.py
-index 861a724..4c93a98 100644
+index 861a724..7c6e0e2 100644
 --- a/addon/mova_local/commands.py
 +++ b/addon/mova_local/commands.py
-@@ -176,7 +176,8 @@ class Commands:
+@@ -169,14 +169,15 @@ class Commands:
+         if suffix not in ent.SELECTS or option not in ent.SELECTS[suffix][1]:
+             log.info("select %s refused: not one of its options", suffix if suffix in ent.SELECTS else "?")
+             return
+-        if not ent.select_available(c, suffix) or ent.select_write(c, suffix, option) is None:
++        target = ent.select_write(c, suffix, option) if ent.select_available(c, suffix) else None
++        if target is None:
+             log.info("select %s refused: unavailable", suffix)
+             return
+ 
          def build():  # values read at send time, so a waiting write keeps the newest other bytes of 4.23
              write = ent.select_write(c, suffix, option) if ent.select_available(c, suffix) else None
-             return None if write is None else set_prop(*write)
+-            return None if write is None else set_prop(*write)
 -        if suffix == "cleaning_mode":  # the other bytes of 4.23 come from a read right before the write
-+        if suffix == "cleaning_mode" or (suffix == "mop_pad_humidity" and ent.group_humidity(c) is not None):
-+            # the other bytes of 4.23 come from a read right before the write
++            return None if write is None or write[0] != target[0] else set_prop(*write)  # moved by the read: refused
++        if target[0] == (4, 23):  # the other bytes of 4.23 come from a read right before the write
              fresh(build, ((4, 23),))
          self._limited(f"select/{suffix}", "replace", build)
  
@@ -53,57 +68,57 @@ index 861a724..4c93a98 100644
              return "action", {"siid": CLEAN[0], "aiid": CLEAN[1], "in": [
                  {"piid": 1, "value": ROOM_CLEAN}, {"piid": 10, "value": selects}]}, None
 diff --git a/addon/mova_local/entities.py b/addon/mova_local/entities.py
-index 57bee8e..b650d3f 100644
+index 57bee8e..f6346b1 100644
 --- a/addon/mova_local/entities.py
 +++ b/addon/mova_local/entities.py
-@@ -452,9 +452,22 @@ SELECTS = {
- }
- SMART_HOST, CLEAN_ROUTE = t.AutoSwitchProperty.CLEANGENIUS.value, t.AutoSwitchProperty.CLEANING_ROUTE.value
- HUMIDITY_WRITE = {"slightly_dry": 5, "moist": 16, "wet": 27}  # §1, 28.1
-+# Robots that report no 28.1 keep the humidity level in byte 2 of 4.23 (1..3), as the integration reads it
-+# [Tasshack: split_group_value, DreameVacuumMopPadHumidity]; r2257o: 4.23 = 0x030000 while the integration showed wet
-+# [observed]
-+GROUP_HUMIDITY = {1: "slightly_dry", 2: "moist", 3: "wet"}
+@@ -455,6 +455,16 @@ HUMIDITY_WRITE = {"slightly_dry": 5, "moist": 16, "wet": 27}  # §1, 28.1
  ROUTE_WRITE = {"quick": int(t.CleaningRoute.QUICK), "standard": int(t.CleaningRoute.STANDARD)}
  
  
 +def group_humidity(c):
-+    """The humidity level in byte 2 of 4.23 (1..3) on a robot that reports no 28.1, else None."""
-+    if num(c, (28, 1)) is not None:
++    """Byte 2 of 4.23 when it is a humidity level (1..3) and the robot reports no 28.1, else None (§5.4)
++    [Tasshack: split_group_value]; r2257o: no 28.1, 4.23 = 0x030000 while the integration showed wet [observed]."""
++    if num(c, (28, 1)) is not None:  # 28.1 wins
 +        return None
 +    group = num(c, (4, 23))
 +    level = None if group is None or not 0 <= group <= 0xFFFFFFFF else (group >> 16) & 0xFF
-+    return level if level in GROUP_HUMIDITY else None
++    return level if level in t.MOP_PAD_HUMIDITY_NAMES else None
 +
 +
  def humidity(value):
      """28.1 wetness -> humidity key: below 6 slightly dry, above 26 wet, else moist (§5.4)."""
      return None if value is None else "slightly_dry" if value < 6 else "wet" if value > 26 else "moist"
-@@ -471,8 +484,9 @@ def select(c, suffix):
-         value = num(c, (4, 4))
-         key = t.SUCTION_LEVEL_NAMES.get(value)
+@@ -473,6 +483,9 @@ def select(c, suffix):
      elif suffix == "mop_pad_humidity":
--        value = num(c, (28, 1))
--        key = humidity(value)
+         value = num(c, (28, 1))
+         key = humidity(value)
 +        level = group_humidity(c)
-+        value = num(c, (28, 1)) if level is None else level
-+        key = humidity(value) if level is None else GROUP_HUMIDITY[level]
++        if level is not None:  # no 28.1: the level in byte 2 of 4.23
++            value, key = level, t.MOP_PAD_HUMIDITY_NAMES[level]
      elif suffix == "cleaning_route":
          value = auto_switch(c, CLEAN_ROUTE)
          key = {4: "quick", 1: "standard"}.get(value)
-@@ -530,5 +544,8 @@ def select_write(c, suffix, option):
+@@ -530,5 +543,7 @@ def select_write(c, suffix, option):
      if suffix == "suction_level":
          return (4, 4), SELECTS[suffix][1].index(option)
      if suffix == "mop_pad_humidity":
-+        if group_humidity(c) is not None:  # byte 2 replaced, the other bytes kept
-+            level = next(n for n, name in GROUP_HUMIDITY.items() if name == option)
-+            return (4, 23), (num(c, (4, 23)) & ~0xFF0000) | (level << 16)
++        if group_humidity(c) is not None:  # §5.4: byte 2 replaced, the other bytes kept
++            return (4, 23), (num(c, (4, 23)) & ~0xFF0000) | (t.MopPadHumidity[option.upper()] << 16)
          return (28, 1), HUMIDITY_WRITE[option]
      return (28, 46), SELECTS[suffix][1].index(option)  # mop_temperature
 diff --git a/addon/mova_local/tasks.py b/addon/mova_local/tasks.py
-index 3e76a7d..19ed011 100644
+index 3e76a7d..db5435c 100644
 --- a/addon/mova_local/tasks.py
 +++ b/addon/mova_local/tasks.py
+@@ -21,7 +21,7 @@ model; F4's model has no bounds). The 4/1 status comes from the fixed STATUS tab
+ can reach fast mapping (21) or mapping (2): those stay ingress-only with a ticket (guard R14).
+ 
+ Suction and water in the area and point items: as `commands._clean_segment` (cached 4.4, default 1; the humidity
+-level 1..3 read from 28.1, default 2). Tasshack takes `status.suction_level` and `status.water_volume`
++level 1..3 from 28.1, else byte 2 of 4.23; default 2). Tasshack takes `status.suction_level` and `status.water_volume`
+ [T dreame/device.py:4779-4791, 5004-5012], and on a self-wash base `water_volume` is the mop pad humidity level
+ derived from the wetness level [T dreame/device.py:8151-8166].
+ 
 @@ -94,7 +94,7 @@ def _repeats(params):
  def _settings(c):
      """(suction, water) exactly as commands._clean_segment builds them."""
@@ -114,7 +129,7 @@ index 3e76a7d..19ed011 100644
  
  def _keys(params, allowed, required):
 diff --git a/docs/ENTITIES.md b/docs/ENTITIES.md
-index 60ef55a..4b2bc7e 100644
+index 60ef55a..3bcd4b1 100644
 --- a/docs/ENTITIES.md
 +++ b/docs/ENTITIES.md
 @@ -32,7 +32,7 @@ Reuse, do not rebuild: `robot.call` and `robot.get_properties` (guard, cache), `
@@ -126,6 +141,15 @@ index 60ef55a..4b2bc7e 100644
  | Cleaning record | event 4.1; arguments by piid: 1 status, 2 time (min), 3 area (m²), 8 start time (epoch s), 13 completed, 10 a JSON string with `cmc`, `area_clean_detail`, `multime`, `pet` | [Tasshack: types.py `CleaningHistory`]; HA-INTEGRATION §6 |
  | Consumables | % and hours: 9.2/9.1 main brush, 10.2/10.1 side brush, 11.1/11.2 filter, 16.1/16.2 sensors, 30.2/30.1 wheel | RULES §3.3 (measured) for the first four; wheel from `tables.py`, [inferred] |
  
+@@ -64,7 +64,7 @@ Fixed command table. Anything else is refused and logged by name. There is no pa
+ 
+ | `command` | `params` | Validation | Robot call |
+ |---|---|---|---|
+-| `clean_segment` | `segments`: int or list of ints; `repeats`: int, optional | 1 to 32 distinct room ids, each one a room of the current map (§6.5), else the whole command is refused; `repeats` 1..3, default 1; unknown keys refused; booleans are not ints | 4/1 as in §1, one item per room: `[id, repeats, suction, water, 1]`, `suction` = cached 4.4 (default 1), `water` = the mop pad humidity level 1..3 that the humidity select reads from 28.1 (§5.4; default 2). On a robot with a self-wash base the integration sends that level here, not raw 4.5 [Tasshack: `clean_segment`, status `water_volume`; defaults inferred] |
++| `clean_segment` | `segments`: int or list of ints; `repeats`: int, optional | 1 to 32 distinct room ids, each one a room of the current map (§6.5), else the whole command is refused; `repeats` 1..3, default 1; unknown keys refused; booleans are not ints | 4/1 as in §1, one item per room: `[id, repeats, suction, water, 1]`, `suction` = cached 4.4 (default 1), `water` = the mop pad humidity level 1..3 that the humidity select reads (§5.4: 28.1, else byte 2 of 4.23; default 2). On a robot with a self-wash base the integration sends that level here, not raw 4.5 [Tasshack: `clean_segment`, status `water_volume`; defaults inferred] |
+ | `remote_control_move_step` | `rotation`: int, `velocity`: int | both required; `rotation` −180..180, `velocity` −300..300 [inferred from the page's values 0, ±45, 180 and 0, 200]; unknown keys refused | `set_properties` 4.15 as in §1. `audio` is `"true"` on the first step after 30 s without one, else `"false"` [Tasshack sends `true` once per session; the 30 s is inferred]. `random` = a fresh random integer |
+ | `request_map` | none | | §6.4 map request |
+ 
 @@ -240,7 +240,7 @@ State = the current key; `options` fixed; attribute `value` = the raw integer. C
  | `cleangenius` | CleanGenius | `off`, `routine_cleaning`, `deep_cleaning` (0, 1, 2) [observed] | `SmartHost` in 4.50 | 4.50 `{"k":"SmartHost","v":n}` | not `task_open` |
  | `cleaning_mode` | Cleaning Mode | `sweeping`, `mopping`, `sweeping_and_mopping`, `mopping_after_sweeping` | `mode` (§4.2) | 4.23 with bits 0-1 replaced, the other bytes kept. Refused when 4.23 is unknown | not `genius`, not `custom`, and not (`task_open` with mode `mopping_after_sweeping`) |
@@ -136,16 +160,25 @@ index 60ef55a..4b2bc7e 100644
  | `mop_temperature` | Mop Temperature | `normal`, `warm` (0, 1) [Tasshack; the option list was empty in the dump] | 28.46 | 28.46 | not `genius`, not `custom`, mode ≠ `sweeping` |
  
 diff --git a/mova_local/commands.py b/mova_local/commands.py
-index 861a724..4c93a98 100644
+index 861a724..7c6e0e2 100644
 --- a/mova_local/commands.py
 +++ b/mova_local/commands.py
-@@ -176,7 +176,8 @@ class Commands:
+@@ -169,14 +169,15 @@ class Commands:
+         if suffix not in ent.SELECTS or option not in ent.SELECTS[suffix][1]:
+             log.info("select %s refused: not one of its options", suffix if suffix in ent.SELECTS else "?")
+             return
+-        if not ent.select_available(c, suffix) or ent.select_write(c, suffix, option) is None:
++        target = ent.select_write(c, suffix, option) if ent.select_available(c, suffix) else None
++        if target is None:
+             log.info("select %s refused: unavailable", suffix)
+             return
+ 
          def build():  # values read at send time, so a waiting write keeps the newest other bytes of 4.23
              write = ent.select_write(c, suffix, option) if ent.select_available(c, suffix) else None
-             return None if write is None else set_prop(*write)
+-            return None if write is None else set_prop(*write)
 -        if suffix == "cleaning_mode":  # the other bytes of 4.23 come from a read right before the write
-+        if suffix == "cleaning_mode" or (suffix == "mop_pad_humidity" and ent.group_humidity(c) is not None):
-+            # the other bytes of 4.23 come from a read right before the write
++            return None if write is None or write[0] != target[0] else set_prop(*write)  # moved by the read: refused
++        if target[0] == (4, 23):  # the other bytes of 4.23 come from a read right before the write
              fresh(build, ((4, 23),))
          self._limited(f"select/{suffix}", "replace", build)
  
@@ -159,57 +192,57 @@ index 861a724..4c93a98 100644
              return "action", {"siid": CLEAN[0], "aiid": CLEAN[1], "in": [
                  {"piid": 1, "value": ROOM_CLEAN}, {"piid": 10, "value": selects}]}, None
 diff --git a/mova_local/entities.py b/mova_local/entities.py
-index 57bee8e..b650d3f 100644
+index 57bee8e..f6346b1 100644
 --- a/mova_local/entities.py
 +++ b/mova_local/entities.py
-@@ -452,9 +452,22 @@ SELECTS = {
- }
- SMART_HOST, CLEAN_ROUTE = t.AutoSwitchProperty.CLEANGENIUS.value, t.AutoSwitchProperty.CLEANING_ROUTE.value
- HUMIDITY_WRITE = {"slightly_dry": 5, "moist": 16, "wet": 27}  # §1, 28.1
-+# Robots that report no 28.1 keep the humidity level in byte 2 of 4.23 (1..3), as the integration reads it
-+# [Tasshack: split_group_value, DreameVacuumMopPadHumidity]; r2257o: 4.23 = 0x030000 while the integration showed wet
-+# [observed]
-+GROUP_HUMIDITY = {1: "slightly_dry", 2: "moist", 3: "wet"}
+@@ -455,6 +455,16 @@ HUMIDITY_WRITE = {"slightly_dry": 5, "moist": 16, "wet": 27}  # §1, 28.1
  ROUTE_WRITE = {"quick": int(t.CleaningRoute.QUICK), "standard": int(t.CleaningRoute.STANDARD)}
  
  
 +def group_humidity(c):
-+    """The humidity level in byte 2 of 4.23 (1..3) on a robot that reports no 28.1, else None."""
-+    if num(c, (28, 1)) is not None:
++    """Byte 2 of 4.23 when it is a humidity level (1..3) and the robot reports no 28.1, else None (§5.4)
++    [Tasshack: split_group_value]; r2257o: no 28.1, 4.23 = 0x030000 while the integration showed wet [observed]."""
++    if num(c, (28, 1)) is not None:  # 28.1 wins
 +        return None
 +    group = num(c, (4, 23))
 +    level = None if group is None or not 0 <= group <= 0xFFFFFFFF else (group >> 16) & 0xFF
-+    return level if level in GROUP_HUMIDITY else None
++    return level if level in t.MOP_PAD_HUMIDITY_NAMES else None
 +
 +
  def humidity(value):
      """28.1 wetness -> humidity key: below 6 slightly dry, above 26 wet, else moist (§5.4)."""
      return None if value is None else "slightly_dry" if value < 6 else "wet" if value > 26 else "moist"
-@@ -471,8 +484,9 @@ def select(c, suffix):
-         value = num(c, (4, 4))
-         key = t.SUCTION_LEVEL_NAMES.get(value)
+@@ -473,6 +483,9 @@ def select(c, suffix):
      elif suffix == "mop_pad_humidity":
--        value = num(c, (28, 1))
--        key = humidity(value)
+         value = num(c, (28, 1))
+         key = humidity(value)
 +        level = group_humidity(c)
-+        value = num(c, (28, 1)) if level is None else level
-+        key = humidity(value) if level is None else GROUP_HUMIDITY[level]
++        if level is not None:  # no 28.1: the level in byte 2 of 4.23
++            value, key = level, t.MOP_PAD_HUMIDITY_NAMES[level]
      elif suffix == "cleaning_route":
          value = auto_switch(c, CLEAN_ROUTE)
          key = {4: "quick", 1: "standard"}.get(value)
-@@ -530,5 +544,8 @@ def select_write(c, suffix, option):
+@@ -530,5 +543,7 @@ def select_write(c, suffix, option):
      if suffix == "suction_level":
          return (4, 4), SELECTS[suffix][1].index(option)
      if suffix == "mop_pad_humidity":
-+        if group_humidity(c) is not None:  # byte 2 replaced, the other bytes kept
-+            level = next(n for n, name in GROUP_HUMIDITY.items() if name == option)
-+            return (4, 23), (num(c, (4, 23)) & ~0xFF0000) | (level << 16)
++        if group_humidity(c) is not None:  # §5.4: byte 2 replaced, the other bytes kept
++            return (4, 23), (num(c, (4, 23)) & ~0xFF0000) | (t.MopPadHumidity[option.upper()] << 16)
          return (28, 1), HUMIDITY_WRITE[option]
      return (28, 46), SELECTS[suffix][1].index(option)  # mop_temperature
 diff --git a/mova_local/tasks.py b/mova_local/tasks.py
-index 3e76a7d..19ed011 100644
+index 3e76a7d..db5435c 100644
 --- a/mova_local/tasks.py
 +++ b/mova_local/tasks.py
+@@ -21,7 +21,7 @@ model; F4's model has no bounds). The 4/1 status comes from the fixed STATUS tab
+ can reach fast mapping (21) or mapping (2): those stay ingress-only with a ticket (guard R14).
+ 
+ Suction and water in the area and point items: as `commands._clean_segment` (cached 4.4, default 1; the humidity
+-level 1..3 read from 28.1, default 2). Tasshack takes `status.suction_level` and `status.water_volume`
++level 1..3 from 28.1, else byte 2 of 4.23; default 2). Tasshack takes `status.suction_level` and `status.water_volume`
+ [T dreame/device.py:4779-4791, 5004-5012], and on a self-wash base `water_volume` is the mop pad humidity level
+ derived from the wetness level [T dreame/device.py:8151-8166].
+ 
 @@ -94,7 +94,7 @@ def _repeats(params):
  def _settings(c):
      """(suction, water) exactly as commands._clean_segment builds them."""
@@ -219,48 +252,60 @@ index 3e76a7d..19ed011 100644
  
  
  def _keys(params, allowed, required):
-diff --git a/tests/test_commands.py b/tests/test_commands.py
-index 6b5baed..32e2610 100644
---- a/tests/test_commands.py
-+++ b/tests/test_commands.py
-@@ -201,8 +201,9 @@ def test_robot_errors_are_logged_not_raised(tmp_path, caplog):
- # selects (§5.4)
- 
- SMART_OFF = '[{"k":"SmartHost","v":0},{"k":"CleanRoute","v":1}]'
--PLAIN = {(4, 50): SMART_OFF, (4, 23): 0x030200, (4, 26): 0, (4, 7): 0, (28, 46): 0}  # sweeping and mopping; bytes 1 and 2 carry
--# other settings; custom mode and task known (the gates fail closed)
-+PLAIN = {(4, 50): SMART_OFF, (4, 23): 0x030200, (4, 26): 0, (4, 7): 0, (28, 1): 16, (28, 46): 0}  # sweeping and mopping;
-+# bytes 1 and 2 carry other settings; custom mode and task known (the gates fail closed); 28.1 known, so the humidity
-+# is written there
- 
- 
- @pytest.mark.parametrize("suffix, option, call", [
-@@ -229,6 +230,24 @@ def test_select_writes(tmp_path, suffix, option, call):
+diff --git a/tests/test_audit_commands.py b/tests/test_audit_commands.py
+index 26d5b95..7704748 100644
+--- a/tests/test_audit_commands.py
++++ b/tests/test_audit_commands.py
+@@ -262,6 +262,17 @@ def test_cleaning_mode_refused_when_the_read_fails(tmp_path):
      drive(tmp_path, PLAIN, body)
  
  
-+@pytest.mark.parametrize("option, value", [("slightly_dry", 0x010200), ("moist", 0x020200), ("wet", 0x030200)])
-+def test_mop_pad_humidity_without_28_1_writes_byte_2_of_4_23(tmp_path, option, value):
++def test_mop_pad_humidity_in_4_23_refused_when_the_read_fails(tmp_path):  # PLAIN has no 28.1: byte 2 of 4.23
 +    async def body(robot, cmd):
++        async def fail(pairs, timeout=8.0, origin=None):
++            raise TimeoutError()
++        robot.get_properties = fail
++        cmd.select("mop_pad_humidity", b"moist")
++        await asyncio.sleep(0.05)
++        assert robot.calls == []
++    drive(tmp_path, PLAIN, body)
++
++
+ @pytest.mark.parametrize("group", [-1, 0x100000000, 10 ** 400])
+ def test_cleaning_mode_out_of_range_refused(tmp_path, group):
+     assert entities.select_write({(4, 23): (group, 0)}, "cleaning_mode", "sweeping") is None
+diff --git a/tests/test_commands.py b/tests/test_commands.py
+index 6b5baed..47227fc 100644
+--- a/tests/test_commands.py
++++ b/tests/test_commands.py
+@@ -226,6 +226,26 @@ def test_select_writes(tmp_path, suffix, option, call):
+         await settle(cmd, 0.15)
+         assert robot.calls == [call]
+         assert robot.reads[0][-1] == (call[1][0]["siid"], call[1][0]["piid"])  # the written property is read back
++    drive(tmp_path, {**PLAIN, (28, 1): 16}, body)  # 28.1 known: the humidity is written there
++
++
++@pytest.mark.parametrize("option, value", [("slightly_dry", 0x011E01), ("moist", 0x021E01), ("wet", 0x031E01)])
++def test_mop_pad_humidity_without_28_1_writes_byte_2_of_a_fresh_4_23(tmp_path, option, value):
++    async def body(robot, cmd):
++        robot.fresh = {(4, 23): 0x021E01}  # newer than the cached 0x030200
 +        cmd.select("mop_pad_humidity", option.encode())
 +        await settle(cmd, 0.15)
-+        assert robot.calls == [prop(4, 23, value)]  # bytes 0 and 1 kept
-+    drive(tmp_path, {k: v for k, v in PLAIN.items() if k != (28, 1)}, body)
++        assert robot.reads[0] == [(4, 23)] and robot.calls == [prop(4, 23, value)]  # bytes 0 and 1 kept
++    drive(tmp_path, PLAIN, body)
 +
 +
-+def test_mop_pad_humidity_in_4_23_keeps_the_other_bytes_from_the_newest_value(tmp_path):
++@pytest.mark.parametrize("group", [0x040000, 0x100030000])
++def test_mop_pad_humidity_refused_when_the_fresh_4_23_moves_the_write_to_28_1(tmp_path, group):
 +    async def body(robot, cmd):
-+        robot.cache[(4, 23)] = (0x021E00, 0)
++        robot.fresh = {(4, 23): group}  # byte 2 no longer a level (or 4.23 out of range): the write would go to 28.1
 +        cmd.select("mop_pad_humidity", b"wet")
-+        await settle(cmd)
-+        assert robot.calls == [prop(4, 23, 0x031E00)]
-+    drive(tmp_path, {k: v for k, v in PLAIN.items() if k != (28, 1)}, body)
-+
-+
- def test_cleaning_mode_keeps_the_other_bytes_from_the_newest_value(tmp_path):
-     async def body(robot, cmd):
-         robot.cache[(4, 23)] = (0x7F1E01, 0)
-@@ -295,6 +314,14 @@ def test_clean_segment_two_rooms_repeats_two(tmp_path):
++        await settle(cmd, 0.15)
++        assert robot.reads[0] == [(4, 23)] and robot.calls == []
+     drive(tmp_path, PLAIN, body)
+ 
+ 
+@@ -295,6 +315,14 @@ def test_clean_segment_two_rooms_repeats_two(tmp_path):
      drive_rooms(tmp_path, {(4, 4): 2, (28, 1): 27}, body)
  
  
@@ -276,10 +321,10 @@ index 6b5baed..32e2610 100644
      async def body(robot, cmd):
          cmd.send_command(b'{"command":"clean_segment","segments":7}')
 diff --git a/tests/test_entities.py b/tests/test_entities.py
-index 674d359..b30a6ec 100644
+index 674d359..1b7debe 100644
 --- a/tests/test_entities.py
 +++ b/tests/test_entities.py
-@@ -353,6 +353,11 @@ def smart(**kv):
+@@ -353,6 +353,12 @@ def smart(**kv):
      ("mop_pad_humidity", {(28, 1): 16}, "moist", 16),
      ("mop_pad_humidity", {(28, 1): 26}, "moist", 26),
      ("mop_pad_humidity", {(28, 1): 27}, "wet", 27),
@@ -287,10 +332,28 @@ index 674d359..b30a6ec 100644
 +    ("mop_pad_humidity", {(4, 23): 0x020102}, "moist", 2),
 +    ("mop_pad_humidity", {(4, 23): 0x010000}, "slightly_dry", 1),
 +    ("mop_pad_humidity", {(4, 23): 0x040000}, None, None),  # byte 2 not a level
++    ("mop_pad_humidity", {(4, 23): 0x100030000}, None, None),  # 4.23 beyond 32 bits
 +    ("mop_pad_humidity", {(4, 23): 0x030000, (28, 1): 16}, "moist", 16),  # 28.1 wins
      ("cleaning_route", {(4, 50): smart(CleanRoute=4)}, "quick", 4),
      ("cleaning_route", {(4, 50): smart(CleanRoute=1)}, "standard", 1),
      ("cleaning_route", {(4, 50): smart(CleanRoute=3), (4, 23): 2}, "standard", 3),  # the mode vacuums
+diff --git a/tests/test_tasks.py b/tests/test_tasks.py
+index 2b6c61d..8ecd4bf 100644
+--- a/tests/test_tasks.py
++++ b/tests/test_tasks.py
+@@ -91,6 +91,12 @@ def test_clean_spot_payload():
+     assert task_call(ctx) == (20, '{"points":[[5,6,1,2,3]]}')
+ 
+ 
++def test_water_from_4_23_without_28_1():
++    ctx = FakeCtx({(4, 4): 2, (4, 23): 0x010000})  # byte 2 of 4.23 = 1: slightly dry (as clean_segment)
++    send(ctx, "clean_spot", {"points": [5, 6]})
++    assert task_call(ctx) == (20, '{"points":[[5,6,1,2,1]]}')
++
++
+ def test_goto_payload():
+     ctx = FakeCtx()
+     send(ctx, "goto", {"x": 1000, "y": -20})
 -- 
 2.56.0
 
