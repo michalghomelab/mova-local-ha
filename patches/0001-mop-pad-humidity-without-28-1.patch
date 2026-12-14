@@ -1,4 +1,4 @@
-From 97b833d70d77792a0fd227901d14ef982f9da18d Mon Sep 17 00:00:00 2001
+From 9ddff2f7129a01e55a5d6f89077ceda3c8209821 Mon Sep 17 00:00:00 2001
 From: michalg- <6586000+michalg-@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 10:31:41 +0100
 Subject: [PATCH] entities: mop pad humidity in 4.23 on robots known to have no
@@ -19,7 +19,12 @@ The robot now keeps robot.absent: the pairs that one of the add-on's
 own reads answered with an error code (the robot answers code -1 for
 what it lacks, PHASE2 §A). A later own read with a value drops the pair
 again. A pair left out of a reply, or only in malformed items, changes
-nothing, since a robot may answer only part of a list. Byte 2 of 4.23
+nothing, since a robot may answer only part of a list. The r2257o
+answers a pair it lacks with {"siid": 28, "code": -1}, without the piid,
+in the request's order; such an item names the pair in its place, but
+only when the reply answers the request item for item (as many items,
+each with the requested siid, and the requested piid where it has one).
+Byte 2 of 4.23
 is used only on a robot known to have no 28.1: 28.1 is in robot.absent
 and not in the cache. Until the poll has read 28.1 (4.23 comes in the
 core read, 28.1 in the second entity block), and whenever 28.1 is
@@ -46,22 +51,22 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  addon/mova_local/discovery.py |  5 +-
  addon/mova_local/entities.py  | 34 ++++++++++++--
  addon/mova_local/provider.py  |  6 +++
- addon/mova_local/robot.py     | 20 ++++++++
+ addon/mova_local/robot.py     | 27 +++++++++++
  addon/mova_local/tasks.py     | 21 +++++----
  docs/ENTITIES.md              |  9 ++--
  mova_local/commands.py        | 17 ++++---
  mova_local/discovery.py       |  5 +-
  mova_local/entities.py        | 34 ++++++++++++--
  mova_local/provider.py        |  6 +++
- mova_local/robot.py           | 20 ++++++++
+ mova_local/robot.py           | 27 +++++++++++
  mova_local/tasks.py           | 21 +++++----
  tests/test_audit_commands.py  | 12 +++++
  tests/test_commands.py        | 87 +++++++++++++++++++++++++++++++++++
  tests/test_discovery_all.py   | 21 +++++++++
  tests/test_entities.py        | 36 +++++++++++++++
- tests/test_robot.py           | 24 ++++++++++
+ tests/test_robot.py           | 52 +++++++++++++++++++++
  tests/test_tasks.py           | 14 ++++++
- 19 files changed, 359 insertions(+), 50 deletions(-)
+ 19 files changed, 401 insertions(+), 50 deletions(-)
 
 diff --git a/addon/mova_local/commands.py b/addon/mova_local/commands.py
 index 8c85ba5..d6c1d7c 100644
@@ -243,7 +248,7 @@ index 8930047..784a46f 100644
          item = self.cache.get((siid, piid))
          return None if item is None else item[0]
 diff --git a/addon/mova_local/robot.py b/addon/mova_local/robot.py
-index c373a5f..ddc5d60 100644
+index c373a5f..a0f8adc 100644
 --- a/addon/mova_local/robot.py
 +++ b/addon/mova_local/robot.py
 @@ -100,6 +100,7 @@ class Robot:
@@ -263,7 +268,7 @@ index c373a5f..ddc5d60 100644
                  for cb in self._props_cbs:  # PROTOCOL §4.4 step 6, core poll and relay alike
                      try:
                          cb(result)
-@@ -180,6 +183,23 @@ class Robot:
+@@ -180,6 +183,30 @@ class Robot:
              if all(type(k) is int for k in key):
                  self.cache[key] = (it["value"], now)
  
@@ -271,12 +276,19 @@ index c373a5f..ddc5d60 100644
 +        """A requested pair whose item carries a code other than 0 is absent until an own read gives it a value
 +        (ENTITIES §4.1: the robot answers code -1 for what it lacks, PHASE2 §A). A pair left out of the reply, or
 +        only in malformed items, changes nothing: a robot may answer part of a list (HA-INTEGRATION §3.5).
-+        Mutated in place, never rebound: commands hold the set while a write waits."""
++        An item may name its siid only (r2257o: {"siid": 28, "code": -1}); it then names the pair in its place,
++        but only in a reply that answers the request item for item: as many items, each with the requested siid,
++        and the requested piid where it has one. Mutated in place, never rebound: commands hold the set while a
++        write waits."""
 +        requested = set(pairs)
-+        for it in items:
++        in_order = len(items) == len(pairs) and all(
++            isinstance(it, dict) and type(it.get("siid")) is int and it["siid"] == siid
++            and ("piid" not in it or type(it["piid"]) is int and it["piid"] == piid)
++            for it, (siid, piid) in zip(items, pairs))
++        for place, it in enumerate(items):
 +            if not isinstance(it, dict):
 +                continue
-+            key = (it.get("siid"), it.get("piid"))
++            key = tuple(pairs[place]) if in_order else (it.get("siid"), it.get("piid"))
 +            if not all(type(k) is int for k in key) or key not in requested:
 +                continue
 +            if it.get("code") == 0 and "value" in it:
@@ -352,7 +364,7 @@ index 3e76a7d..cdf702d 100644
          log.info("%s refused: %s", name, e)
          return
 diff --git a/docs/ENTITIES.md b/docs/ENTITIES.md
-index 3bc88b7..60ce054 100644
+index 3bc88b7..9988617 100644
 --- a/docs/ENTITIES.md
 +++ b/docs/ENTITIES.md
 @@ -33,7 +33,7 @@ Reuse, do not rebuild: `robot.call` and `robot.get_properties` (guard, cache), `
@@ -377,7 +389,7 @@ index 3bc88b7..60ce054 100644
  
  - At connect and after `dev_start` (existing poll): `CORE`, `EXTRA`, plus a new block `ENTITY`: 4.1, 4.6, 4.17, 4.18, 4.26, 4.40, 4.41, 4.45, 4.50, 4.52, 4.53, 4.58, 4.63, 4.64, 9.1 to 16.2 not yet in `CORE`, 15.3, 15.5, 27.1 to 27.5, 27.15, 28.1, 28.46, 30.1, 30.2 [inferred list: every property §5 names].
  - Pushes (`properties_changed`) update the cache as today.
-+- A pair that one of the add-on's own reads answers with an item carrying a code other than 0 (the robot answers `code -1` for what it lacks, PHASE2 §A) is noted as absent (`robot.absent`) until one of its own reads gives it a value. A pair left out of a reply changes nothing (a robot may answer part of a list, HA-INTEGRATION §3.5). Only §5.4's mop pad humidity uses it: a robot is known to have no 28.1 once 28.1 is noted and not cached (#24 review).
++- A pair that one of the add-on's own reads answers with an item carrying a code other than 0 (the robot answers `code -1` for what it lacks, PHASE2 §A) is noted as absent (`robot.absent`) until one of its own reads gives it a value. A pair left out of a reply changes nothing (a robot may answer part of a list, HA-INTEGRATION §3.5). The r2257o (fw 4.3.9) leaves the piid out of such an item (`{"siid": 28, "code": -1}`) and answers in the request's order, so an item without a piid names the pair in its place, but only in a reply that answers the request item for item: as many items, each with the requested siid, and the requested piid where it has one. Only §5.4's mop pad humidity uses it: a robot is known to have no 28.1 once 28.1 is noted and not cached (#24 review).
  - Safety poll: `CORE` + `ENTITY` every 60 s while a task is open or the robot is off the dock, every 300 s otherwise [inferred]. One poll in flight at a time; a failed poll is logged by type and not retried before the next tick.
  - After each command the add-on sends: one read of 2.1, 3.2, 4.1, 4.7, 4.25 and the property written, 2 s later [inferred; Tasshack sets optimistic values instead, not ported].
  - Which properties the robot pushes on its own is not known (§12 Q2). The poll intervals shrink or grow once it is.
@@ -579,7 +591,7 @@ index 8930047..784a46f 100644
          item = self.cache.get((siid, piid))
          return None if item is None else item[0]
 diff --git a/mova_local/robot.py b/mova_local/robot.py
-index c373a5f..ddc5d60 100644
+index c373a5f..a0f8adc 100644
 --- a/mova_local/robot.py
 +++ b/mova_local/robot.py
 @@ -100,6 +100,7 @@ class Robot:
@@ -599,7 +611,7 @@ index c373a5f..ddc5d60 100644
                  for cb in self._props_cbs:  # PROTOCOL §4.4 step 6, core poll and relay alike
                      try:
                          cb(result)
-@@ -180,6 +183,23 @@ class Robot:
+@@ -180,6 +183,30 @@ class Robot:
              if all(type(k) is int for k in key):
                  self.cache[key] = (it["value"], now)
  
@@ -607,12 +619,19 @@ index c373a5f..ddc5d60 100644
 +        """A requested pair whose item carries a code other than 0 is absent until an own read gives it a value
 +        (ENTITIES §4.1: the robot answers code -1 for what it lacks, PHASE2 §A). A pair left out of the reply, or
 +        only in malformed items, changes nothing: a robot may answer part of a list (HA-INTEGRATION §3.5).
-+        Mutated in place, never rebound: commands hold the set while a write waits."""
++        An item may name its siid only (r2257o: {"siid": 28, "code": -1}); it then names the pair in its place,
++        but only in a reply that answers the request item for item: as many items, each with the requested siid,
++        and the requested piid where it has one. Mutated in place, never rebound: commands hold the set while a
++        write waits."""
 +        requested = set(pairs)
-+        for it in items:
++        in_order = len(items) == len(pairs) and all(
++            isinstance(it, dict) and type(it.get("siid")) is int and it["siid"] == siid
++            and ("piid" not in it or type(it["piid"]) is int and it["piid"] == piid)
++            for it, (siid, piid) in zip(items, pairs))
++        for place, it in enumerate(items):
 +            if not isinstance(it, dict):
 +                continue
-+            key = (it.get("siid"), it.get("piid"))
++            key = tuple(pairs[place]) if in_order else (it.get("siid"), it.get("piid"))
 +            if not all(type(k) is int for k in key) or key not in requested:
 +                continue
 +            if it.get("code") == 0 and "value" in it:
@@ -816,7 +835,7 @@ index 470f679..5000674 100644
      async def body(robot, cmd):
          cmd.send_command(b'{"command":"clean_segment","segments":7}')
 diff --git a/tests/test_discovery_all.py b/tests/test_discovery_all.py
-index 03d05a8..82031d5 100644
+index 03d05a8..7a03e67 100644
 --- a/tests/test_discovery_all.py
 +++ b/tests/test_discovery_all.py
 @@ -282,6 +282,27 @@ def test_select_config_state_and_write(tls_files, tmp_path):
@@ -836,7 +855,7 @@ index 03d05a8..82031d5 100644
 +            assert json.loads(ha.retained[f"{BASE}/vacuum/attributes"])["mop_pad_humidity"] is None
 +            read = asyncio.create_task(app.robot.get_properties([(28, 1)]))  # as the ENTITY block reads it
 +            cmd = await ctrl(c)
-+            await reply(c, cmd["id"], [{"did": DID, "siid": 28, "piid": 1, "code": -1}])
++            await reply(c, cmd["id"], [{"did": DID, "siid": 28, "code": -1}])  # r2257o: no piid in an error item
 +            await read
 +            await push(c, ((4, 23), 0x030000))
 +            await ha.until(lambda: ha.retained.get(f"{BASE}/select/mop_pad_humidity/state") == b"wet")
@@ -902,10 +921,10 @@ index 3a728d5..cac5a0d 100644
  
  
 diff --git a/tests/test_robot.py b/tests/test_robot.py
-index b712e48..4687a9b 100644
+index b712e48..7eee164 100644
 --- a/tests/test_robot.py
 +++ b/tests/test_robot.py
-@@ -256,6 +256,30 @@ def test_get_properties_in_blocks_of_12_and_cache(tls_files, tmp_path):
+@@ -256,6 +256,58 @@ def test_get_properties_in_blocks_of_12_and_cache(tls_files, tmp_path):
      with_robot(tls_files, tmp_path, body)
  
  
@@ -930,6 +949,34 @@ index b712e48..4687a9b 100644
 +        assert robot.absent == {(28, 46)}  # a value clears it
 +        await read([(28, 1), (7, 7)], {}, origin=RELAY)
 +        assert robot.absent == {(28, 46)}  # a relayed read changes nothing
++    with_robot(tls_files, tmp_path, body)
++
++
++def test_get_properties_notes_an_error_item_without_piid_by_its_place(tls_files, tmp_path):
++    """r2257o, fw 4.3.9: an error item names the siid only, {"siid": 28, "code": -1}; the reply keeps the request's order."""
++    async def body(b, robot, c):
++        async def read(pairs, answer):
++            task = asyncio.create_task(robot.get_properties(pairs, timeout=2))
++            cmd = await ctrl(c)
++            await reply(c, cmd["id"], answer)
++            return await task
++        lacks = lambda siid: {"did": DID, "siid": siid, "code": -1}
++        value = lambda siid, piid, v: {"did": DID, "siid": siid, "piid": piid, "code": 0, "value": v}
++        await read([(28, 1), (4, 23), (28, 46)], [lacks(28), value(4, 23, 196611), lacks(28)])
++        assert robot.absent == {(28, 1), (28, 46)}  # item for item: each place names its pair
++        assert robot.cache[(4, 23)][0] == 196611
++        robot.absent.clear()
++        await read([(28, 1), (4, 23), (28, 46)], [lacks(28), value(4, 23, 1)])
++        await read([(28, 1), (4, 23)], [value(4, 23, 1), lacks(28)])
++        await read([(28, 1), (4, 23)], [lacks(27), value(4, 23, 1)])
++        await read([(28, 1), (4, 23)], [lacks(28), value(4, 24, 1)])
++        await read([(28, 1), (4, 23)], [lacks(28), {"did": DID, "siid": 4, "piid": True, "code": -1}])
++        assert robot.absent == set()  # short, reordered, another siid or piid in a place: no place names a pair
++        await read([(28, 1)], [lacks(28)])
++        assert robot.absent == {(28, 1)}
++        await read([(28, 1)], [{"did": DID, "siid": 28, "code": 0, "value": 3}])
++        assert robot.absent == set()  # a value in that place clears it (not cached: no piid to file it under)
++        assert (28, 1) not in robot.cache
 +    with_robot(tls_files, tmp_path, body)
 +
 +
