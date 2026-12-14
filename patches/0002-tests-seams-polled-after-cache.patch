@@ -1,0 +1,37 @@
+From 1a8fc79c7a5fe31cff81b532e6b6c8c3062daf41 Mon Sep 17 00:00:00 2001
+From: michalg- <6586000+michalg-@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:50:13 +0100
+Subject: [PATCH] tests: set polled only once the pushed child lock is in the
+ cache
+
+test_restart_keeps_provider_entities_until_the_first_full_read pushes
+4.27 and sets robot.polled right after. The push reaches the robot's
+cache only after the broker has handled it, so a discovery tick in
+between sees a finished first read without the child lock, sweeps its
+stored config and the test fails. A real poll fills the cache before it
+sets polled; the test now waits for the cache the same way.
+
+It failed twice in a row on GitHub's ubuntu-latest runner and never
+locally. Handling robot publishes 0.1 s late makes it fail every time
+without this change and pass with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/test_seams.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tests/test_seams.py b/tests/test_seams.py
+index 5210a09..8e557cd 100644
+--- a/tests/test_seams.py
++++ b/tests/test_seams.py
+@@ -198,6 +198,7 @@ def test_restart_keeps_provider_entities_until_the_first_full_read(tls_files, tm
+             stored = json.loads((tmp_path / discovery.STORED).read_text())
+             assert CONFIG in stored and stale in stored  # still remembered for the later sweep
+             await push(s.c, (CHILD_LOCK, 1))
++            await s.ha.until(lambda: s.ctx.value(*CHILD_LOCK) is not None)  # as a real poll: the cache first
+             s.app.robot.polled = True  # the first full read is done
+             await s.ha.until(lambda: stale in {p.topic for p in s.ha.pubs if p.retain and not p.payload})
+             assert CONFIG in s.ha.retained and CONFIG not in {p.topic for p in s.ha.pubs if p.retain and not p.payload}
+-- 
+2.56.0
+
