@@ -117,12 +117,16 @@ jobs:
       # upstream's as is, so its tests are not rerun here. They run in a throwaway
       # container on the image's base, which sees neither the job's token nor the
       # registry login.
+      # test_release_copy_equals_source is left out: it checks that upstream committed
+      # addon/mova_local/ (the Supervisor's copy, made by tools/release.sh) in step with
+      # mova_local/. The plain image copies only mova_local/, so a stale copy upstream
+      # (as after upstream #57) is no reason to stop our build.
       - name: Run upstream tests with our patches
         if: steps.check.outputs.build == 'true' && steps.patches.outputs.count != '0'
         run: |
           base=$(sed -nE 's/^FROM ([^ ]+).*/\1/p' src/Dockerfile | head -1)
           docker run --rm -v "$PWD/src:/w" -w /w "$base" sh -c \
-            'apk add --no-cache ffmpeg openssl bash rsync >/dev/null && pip install --quiet pytest && python3 -m pytest -q -p no:cacheprovider'
+            'apk add --no-cache ffmpeg openssl bash rsync >/dev/null && pip install --quiet pytest && python3 -m pytest -q -p no:cacheprovider --deselect tests/test_addon_packaging.py::test_release_copy_equals_source'
 
       - name: Build and push
         if: steps.check.outputs.build == 'true'
